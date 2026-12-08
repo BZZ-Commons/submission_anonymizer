@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Moodle-Abgaben anonymisieren
+Anonymize Moodle submissions
 ============================
 
-Nimmt einen entpackten Moodle-Download einer Aufgabe, in dem pro Person ein
-Ordner "Vorname Nachname_<id>_assignsubmission_..." liegt, und erzeugt:
+Takes an unpacked Moodle download of an assignment, in which each person has a
+folder "Firstname Lastname_<id>_assignsubmission_...", and produces:
 
-  * Ordner student01, student02, ... (ohne echte Namen und ohne Moodle-ID)
-  * Dateien nach Vorgabe benannt, z.B. PSP.pdf bzw. PSP_01.pdf, PSP_02.pdf ...
-    (die Original-Endung bleibt erhalten, wenn sie von der Vorgabe abweicht)
-  * eine CSV-Datei "student01;Vorname;Nachname" mit der Zuordnung
+  * folders student01, student02, ... (without real names and without Moodle ID)
+  * files named according to a template, e.g. PSP.pdf or PSP_01.pdf, PSP_02.pdf ...
+    (the original extension is kept if it differs from the template)
+  * a CSV file "student01;firstname;lastname" with the mapping
 
-Standardmässig wird in einen NEUEN Zielordner kopiert; das Original bleibt
-unverändert. Läuft komplett lokal, nur Python-Standardbibliothek.
+By default everything is copied into a NEW target folder; the original stays
+unchanged. Runs entirely locally, Python standard library only.
 
-Beispiel:
-    python moodle_anonymisieren.py "C:\\Downloads\\Aufgabe1" --vorgabe PSP.pdf --dry-run
-    python moodle_anonymisieren.py "C:\\Downloads\\Aufgabe1" --vorgabe PSP.pdf
+Example:
+    python moodle_anonym.py "C:\\Downloads\\Assignment1" --template PSP.pdf --dry-run
+    python moodle_anonym.py "C:\\Downloads\\Assignment1" --template PSP.pdf
 """
 
 import argparse
@@ -30,240 +30,316 @@ import sys
 import unicodedata
 from pathlib import Path
 
-# "Vorname Nachname_1234567_assignsubmission_file_" (Moodle-Standard)
-MOODLE_ORDNER = re.compile(r"^(?P<name>.+?)_(?P<id>\d+)_(?P<rest>.*)$")
+# "Firstname Lastname_1234567_assignsubmission_file_" (Moodle default)
+MOODLE_FOLDER = re.compile(r"^(?P<name>.+?)_(?P<id>\d+)_(?P<rest>.*)$")
 
 
 def nfc(text):
-    """Unicode normalisieren (macOS liefert Umlaute zerlegt)."""
+    """Normalize Unicode (macOS returns umlauts decomposed)."""
     return unicodedata.normalize("NFC", text)
 
 
-def sortschluessel(text):
-    """Sortierung ohne Gross-/Kleinschreibung und Akzente, aber stabil."""
-    zerlegt = unicodedata.normalize("NFKD", text)
-    ohne_akzente = "".join(z for z in zerlegt if not unicodedata.combining(z))
-    return (ohne_akzente.casefold(), text)
+def sort_key(text):
+    """Sort ignoring case and accents, but stable."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    without_accents = "".join(c for c in decomposed if not unicodedata.combining(c))
+    return (without_accents.casefold(), text)
 
 
-def name_aufteilen(vollname, trennung):
-    """Liefert (vorname, nachname).
+def split_name(full_name, split_mode):
+    """Return (first_name, last_name).
 
-    trennung = "letztes": letztes Wort ist der Nachname  (Anna Maria Muster)
-    trennung = "erstes" : erstes Wort ist der Vorname    (Hans Müller Meier)
+    split_mode = "last":  last word is the last name   (Anna Maria Muster)
+    split_mode = "first": first word is the first name (Hans Müller Meier)
     """
-    teile = vollname.split()
-    if len(teile) == 1:
-        return teile[0], ""
-    if trennung == "erstes":
-        return teile[0], " ".join(teile[1:])
-    return " ".join(teile[:-1]), teile[-1]
+    parts = full_name.split()
+    if len(parts) == 1:
+        return parts[0], ""
+    if split_mode == "first":
+        return parts[0], " ".join(parts[1:])
+    return " ".join(parts[:-1]), parts[-1]
 
 
-def ordner_zerlegen(ordnername):
-    """Liefert (vollname, moodle_id oder None) aus dem Ordnernamen."""
-    m = MOODLE_ORDNER.match(ordnername)
+def parse_folder_name(folder_name):
+    """Return (full_name, moodle_id or None) from the folder name."""
+    m = MOODLE_FOLDER.match(folder_name)
     if m:
         return m.group("name").strip(), m.group("id")
-    if "_" in ordnername:
-        return ordnername.split("_", 1)[0].strip(), None
-    return ordnername.strip(), None
+    if "_" in folder_name:
+        return folder_name.split("_", 1)[0].strip(), None
+    return folder_name.strip(), None
 
 
-def ist_versteckt(pfad):
-    return pfad.name.startswith(".") or pfad.name in ("Thumbs.db", "desktop.ini")
+def is_hidden(path):
+    return path.name.startswith(".") or path.name in ("Thumbs.db", "desktop.ini")
 
 
-def dateien_sammeln(ordner):
-    """Alle Dateien (rekursiv) eines Abgabeordners, stabil sortiert."""
-    dateien = []
-    for wurzel, unterordner, namen in os.walk(ordner):
-        unterordner[:] = sorted((u for u in unterordner if not u.startswith(".")),
-                                key=sortschluessel)
-        for n in namen:
-            p = Path(wurzel) / n
-            if not ist_versteckt(p):
-                dateien.append(p)
-    return sorted(dateien, key=lambda p: [sortschluessel(t) for t in p.relative_to(ordner).parts])
+def collect_files(folder):
+    """All files (recursively) of a submission folder, stably sorted."""
+    files = []
+    for root, subfolders, names in os.walk(folder):
+        subfolders[:] = sorted((s for s in subfolders if not s.startswith(".")),
+                               key=sort_key)
+        for n in names:
+            p = Path(root) / n
+            if not is_hidden(p):
+                files.append(p)
+    return sorted(files, key=lambda p: [sort_key(t) for t in p.relative_to(folder).parts])
 
 
-def neuer_dateiname(vorgabe_stamm, vorgabe_endung, original, nummer, stellen):
-    endung = original.suffix  # Original-Endung bleibt (ohne Endung -> keine)
-    # Endung der Vorgabe verwenden, wenn sie (bis auf Gross/Klein) gleich ist
-    if vorgabe_endung and endung.lower() == vorgabe_endung.lower():
-        endung = vorgabe_endung
-    if nummer is None:
-        return f"{vorgabe_stamm}{endung}"
-    return f"{vorgabe_stamm}_{nummer:0{stellen}d}{endung}"
+def new_file_name(template_stem, template_suffix, original, number, digits):
+    suffix = original.suffix  # keep original extension (no extension -> none)
+    # Use the template's extension if it is equal (ignoring case)
+    if template_suffix and suffix.lower() == template_suffix.lower():
+        suffix = template_suffix
+    if number is None:
+        return f"{template_stem}{suffix}"
+    return f"{template_stem}_{number:0{digits}d}{suffix}"
 
 
-def plan_erstellen(quelle, args):
-    """Ermittelt Personen, Platzhalter und alle Kopier-/Umbenennaktionen."""
-    personen = {}      # schluessel -> {"name":..., "ordner":[...]}
-    uebersprungen = []
-    for eintrag in sorted(quelle.iterdir(), key=lambda p: sortschluessel(p.name)):
-        if ist_versteckt(eintrag):
+def build_plan(source, args):
+    """Determine persons, placeholders and all copy/rename actions."""
+    persons = {}       # key -> {"name":..., "folders":[...]}
+    skipped = []
+    for entry in sorted(source.iterdir(), key=lambda p: sort_key(p.name)):
+        if is_hidden(entry):
             continue
-        if not eintrag.is_dir():
-            uebersprungen.append(eintrag)
+        if not entry.is_dir():
+            skipped.append(entry)
             continue
-        vollname, moodle_id = ordner_zerlegen(nfc(eintrag.name))
-        vollname = " ".join(vollname.split())
-        # Ältere Moodle-Versionen erzeugen pro Abgabetyp (file/onlinetext)
-        # einen eigenen Ordner: gleiche Person -> gleicher Platzhalter.
-        schluessel = (vollname, moodle_id)
-        personen.setdefault(schluessel, {"name": vollname, "ordner": []})
-        personen[schluessel]["ordner"].append(eintrag)
+        full_name, moodle_id = parse_folder_name(nfc(entry.name))
+        full_name = " ".join(full_name.split())
+        # Older Moodle versions create a separate folder per submission type
+        # (file/onlinetext): same person -> same placeholder.
+        key = (full_name, moodle_id)
+        persons.setdefault(key, {"name": full_name, "folders": []})
+        persons[key]["folders"].append(entry)
 
-    reihenfolge = sorted(personen, key=lambda k: (sortschluessel(k[0]), k[1] or ""))
-    if args.mischen is not None:
-        random.Random(args.mischen).shuffle(reihenfolge)
+    order = sorted(persons, key=lambda k: (sort_key(k[0]), k[1] or ""))
+    if args.shuffle is not None:
+        random.Random(args.shuffle).shuffle(order)
 
-    stellen_p = max(2, len(str(len(reihenfolge))))
-    vorgabe = Path(args.vorgabe)
-    vorgabe_stamm, vorgabe_endung = vorgabe.stem, vorgabe.suffix
+    person_digits = max(2, len(str(len(order))))
+    template = Path(args.template)
+    template_stem, template_suffix = template.stem, template.suffix
 
-    zuordnung, aktionen, leere = [], [], []
-    for i, schluessel in enumerate(reihenfolge, start=1):
-        person = personen[schluessel]
-        platzhalter = f"{args.praefix}{i:0{stellen_p}d}"
-        vorname, nachname = name_aufteilen(person["name"], args.trennung)
-        zuordnung.append((platzhalter, vorname, nachname, person))
+    mapping, actions, empty = [], [], []
+    for i, key in enumerate(order, start=1):
+        person = persons[key]
+        placeholder = f"{args.prefix}{i:0{person_digits}d}"
+        first_name, last_name = split_name(person["name"], args.split)
+        mapping.append((placeholder, first_name, last_name, person))
 
-        dateien = []
-        for ordner in person["ordner"]:
-            dateien.extend((ordner, d) for d in dateien_sammeln(ordner))
-        if not dateien:
-            leere.append(platzhalter)
-        stellen_d = max(2, len(str(len(dateien))))
-        for n, (ordner, datei) in enumerate(dateien, start=1):
-            nummer = None if len(dateien) == 1 else n
-            ziel_name = neuer_dateiname(vorgabe_stamm, vorgabe_endung, datei, nummer, stellen_d)
-            if args.unterordner_behalten:
-                rel_ordner = datei.parent.relative_to(ordner)
+        files = []
+        for folder in person["folders"]:
+            files.extend((folder, f) for f in collect_files(folder))
+        if not files:
+            empty.append(placeholder)
+        file_digits = max(2, len(str(len(files))))
+        for n, (folder, file) in enumerate(files, start=1):
+            number = None if len(files) == 1 else n
+            target_name = new_file_name(template_stem, template_suffix, file, number, file_digits)
+            if args.keep_subfolders:
+                rel_folder = file.parent.relative_to(folder)
             else:
-                rel_ordner = Path()
-            aktionen.append((datei, Path(platzhalter) / rel_ordner / ziel_name))
-    return zuordnung, aktionen, uebersprungen, leere
+                rel_folder = Path()
+            actions.append((file, Path(placeholder) / rel_folder / target_name))
+    return mapping, actions, skipped, empty
 
 
-def namen_pruefen(zuordnung, aktionen):
-    """Sicherheitsnetz: kommt ein Namensteil (>= 3 Zeichen) noch in einem Zielpfad vor?"""
-    teile = set()
-    for _, vorname, nachname, _ in zuordnung:
-        for t in (vorname + " " + nachname).split():
+def check_names(mapping, actions):
+    """Safety net: does any name part (>= 3 characters) still appear in a target path?"""
+    parts = set()
+    for _, first_name, last_name, _ in mapping:
+        for t in (first_name + " " + last_name).split():
             if len(t) >= 3:
-                teile.add(t.casefold())
-    treffer = []
-    for _, ziel in aktionen:
-        pfad = nfc(str(ziel)).casefold()
-        for t in teile:
-            if re.search(r"(?<![^\W\d_])" + re.escape(t) + r"(?![^\W\d_])", pfad):
-                treffer.append((ziel, t))
-    return treffer
+                parts.add(t.casefold())
+    hits = []
+    for _, target in actions:
+        path = nfc(str(target)).casefold()
+        for t in parts:
+            if re.search(r"(?<![^\W\d_])" + re.escape(t) + r"(?![^\W\d_])", path):
+                hits.append((target, t))
+    return hits
+
+
+def name_variants(first_name, last_name):
+    """Strings to remove from PDF text: full name, then single name parts (>= 3 characters)."""
+    full = (first_name + " " + last_name).strip()
+    variants = {full} if full else set()
+    variants.update(t for t in full.split() if len(t) >= 3)
+    # longest first, so "Anna Maria" is handled before "Anna"
+    return sorted(variants, key=len, reverse=True)
+
+
+def redact_pdf(src, dst, names):
+    """Copy a PDF to dst, black out all occurrences of names, and wipe metadata.
+
+    Returns (number_of_redactions, pages_without_text_layer).
+    Requires PyMuPDF (pip install pymupdf).
+    """
+    import pymupdf  # PyMuPDF (optional dependency)
+
+    count, no_text = 0, []
+    with pymupdf.open(src) as doc:
+        if doc.needs_pass:
+            raise ValueError("PDF is password protected")
+        for page in doc:
+            found = False
+            for name in names:
+                # search_for ignores case; also try the decomposed (NFD) spelling
+                for variant in {name, unicodedata.normalize("NFD", name)}:
+                    for rect in page.search_for(variant):
+                        page.add_redact_annot(rect, fill=(0, 0, 0))
+                        count += 1
+                        found = True
+            if found:
+                # text and vector graphics under the boxes are removed; images are left alone
+                page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
+            if not page.get_text().strip() and page.get_images():
+                no_text.append(page.number + 1)
+        doc.set_metadata({})          # author, title, creator, ...
+        doc.del_xml_metadata()        # XMP metadata
+        doc.save(dst, garbage=4, deflate=True, clean=True)
+    return count, no_text
+
+
+def pdf_text(path):
+    import pymupdf  # PyMuPDF (optional dependency)
+    with pymupdf.open(path) as doc:
+        return "\n".join(page.get_text() for page in doc)
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Anonymisiert einen Moodle-Download (Ordner pro Person).")
-    parser.add_argument("quelle", help="Entpackter Moodle-Download-Ordner")
-    parser.add_argument("--vorgabe", required=True,
-                        help="Dateiname-Vorgabe, z.B. PSP.pdf")
-    parser.add_argument("--ziel",
-                        help="Zielordner (Standard: <quelle>_anonym). Muss leer sein oder nicht existieren.")
+        description="Anonymizes a Moodle download (one folder per person).")
+    parser.add_argument("source", help="Unpacked Moodle download folder")
+    parser.add_argument("--template", required=True,
+                        help="File name template, e.g. PSP.pdf")
+    parser.add_argument("--target",
+                        help="Target folder (default: <source>_anonym). Must be empty or not exist.")
     parser.add_argument("--csv",
-                        help="Pfad der Zuordnungs-CSV (Standard: <quelle>_zuordnung.csv, NICHT im Zielordner)")
-    parser.add_argument("--praefix", default="student", help="Platzhalter-Präfix (Standard: student)")
-    parser.add_argument("--trennung", choices=["letztes", "erstes"], default="letztes",
-                        help="Bei mehr als zwei Wörtern: 'letztes' = letztes Wort ist Nachname (Standard), "
-                             "'erstes' = erstes Wort ist Vorname")
-    parser.add_argument("--mischen", type=int, metavar="SEED", nargs="?", const=-1, default=None,
-                        help="Platzhalter in zufälliger statt alphabetischer Reihenfolge vergeben "
-                             "(mit Zahl als Seed reproduzierbar)")
-    parser.add_argument("--unterordner-behalten", action="store_true",
-                        help="Unterordner innerhalb einer Abgabe beibehalten (Standard: alle Dateien flach "
-                             "in den Personenordner). Achtung: Unterordnernamen werden nicht verändert.")
-    parser.add_argument("--csv-kopfzeile", action="store_true",
-                        help="Kopfzeile 'platzhalter;vorname;nachname' in die CSV schreiben")
+                        help="Path of the mapping CSV (default: <source>_mapping.csv, NOT in the target folder)")
+    parser.add_argument("--prefix", default="student", help="Placeholder prefix (default: student)")
+    parser.add_argument("--split", choices=["last", "first"], default="last",
+                        help="For names with more than two words: 'last' = last word is the last name "
+                             "(default), 'first' = first word is the first name")
+    parser.add_argument("--shuffle", type=int, metavar="SEED", nargs="?", const=-1, default=None,
+                        help="Assign placeholders in random instead of alphabetical order "
+                             "(reproducible if a number is given as seed)")
+    parser.add_argument("--keep-subfolders", action="store_true",
+                        help="Keep subfolders within a submission (default: all files flat "
+                             "in the person folder). Note: subfolder names are not modified.")
+    parser.add_argument("--csv-header", action="store_true",
+                        help="Write the header 'placeholder;firstname;lastname' to the CSV")
+    parser.add_argument("--redact-pdf", action="store_true",
+                        help="Also black out the person's name inside PDF files and remove PDF metadata "
+                             "(requires PyMuPDF: pip install pymupdf)")
     parser.add_argument("--dry-run", action="store_true",
-                        help="Nur anzeigen, was passieren würde; nichts schreiben")
+                        help="Only show what would happen; write nothing")
     args = parser.parse_args()
 
-    # "--mischen" ohne Zahl -> zufälliger Seed
-    if args.mischen == -1:
-        args.mischen = random.SystemRandom().randrange(1, 10**9)
+    # "--shuffle" without a number -> random seed
+    if args.shuffle == -1:
+        args.shuffle = random.SystemRandom().randrange(1, 10**9)
 
-    quelle = Path(args.quelle).expanduser().resolve()
-    if not quelle.is_dir():
-        sys.exit(f"Fehler: Quellordner nicht gefunden: {quelle}")
-    if not Path(args.vorgabe).stem or Path(args.vorgabe).name != args.vorgabe:
-        sys.exit("Fehler: --vorgabe muss ein reiner Dateiname sein, z.B. PSP.pdf")
+    source = Path(args.source).expanduser().resolve()
+    if not source.is_dir():
+        sys.exit(f"Error: source folder not found: {source}")
+    if not Path(args.template).stem or Path(args.template).name != args.template:
+        sys.exit("Error: --template must be a plain file name, e.g. PSP.pdf")
 
-    ziel = Path(args.ziel).expanduser().resolve() if args.ziel else quelle.with_name(quelle.name + "_anonym")
-    csv_pfad = Path(args.csv).expanduser().resolve() if args.csv else quelle.with_name(quelle.name + "_zuordnung.csv")
+    target = Path(args.target).expanduser().resolve() if args.target else source.with_name(source.name + "_anonym")
+    csv_path = Path(args.csv).expanduser().resolve() if args.csv else source.with_name(source.name + "_mapping.csv")
 
-    if ziel == quelle or quelle in ziel.parents:
-        sys.exit("Fehler: Der Zielordner darf nicht im Quellordner liegen.")
-    if ziel.exists() and any(ziel.iterdir()):
-        sys.exit(f"Fehler: Zielordner existiert und ist nicht leer: {ziel}")
-    if csv_pfad.exists():
-        sys.exit(f"Fehler: CSV existiert bereits (wird nicht überschrieben): {csv_pfad}")
-    if ziel in csv_pfad.parents:
-        print("WARNUNG: Die CSV liegt im Zielordner – beim Weitergeben nicht vergessen, sie zu entfernen!")
+    if target == source or source in target.parents:
+        sys.exit("Error: the target folder must not be inside the source folder.")
+    if target.exists() and any(target.iterdir()):
+        sys.exit(f"Error: target folder exists and is not empty: {target}")
+    if csv_path.exists():
+        sys.exit(f"Error: CSV already exists (will not be overwritten): {csv_path}")
+    if target in csv_path.parents:
+        print("WARNING: The CSV is inside the target folder - remember to remove it before sharing!")
 
-    zuordnung, aktionen, uebersprungen, leere = plan_erstellen(quelle, args)
-    if not zuordnung:
-        sys.exit("Fehler: Keine Abgabeordner gefunden.")
+    if args.redact_pdf:
+        try:
+            import pymupdf  # PyMuPDF (optional dependency)
+        except ImportError:
+            sys.exit("Error: --redact-pdf requires PyMuPDF. Install it with: pip install pymupdf")
 
-    print(f"Quelle : {quelle}")
-    print(f"Ziel   : {ziel}")
-    print(f"CSV    : {csv_pfad}")
-    print(f"Personen: {len(zuordnung)}, Dateien: {len(aktionen)}")
-    if args.mischen is not None:
-        print(f"Reihenfolge zufällig (Seed {args.mischen})")
+    mapping, actions, skipped, empty = build_plan(source, args)
+    if not mapping:
+        sys.exit("Error: no submission folders found.")
+
+    print(f"Source : {source}")
+    print(f"Target : {target}")
+    print(f"CSV    : {csv_path}")
+    print(f"Persons: {len(mapping)}, files: {len(actions)}")
+    if args.shuffle is not None:
+        print(f"Random order (seed {args.shuffle})")
     print()
-    for platzhalter, vorname, nachname, person in zuordnung:
-        ordner = ", ".join(o.name for o in person["ordner"])
-        print(f"{platzhalter}: {vorname} | {nachname}   <- {ordner}")
+    for placeholder, first_name, last_name, person in mapping:
+        folders = ", ".join(f.name for f in person["folders"])
+        print(f"{placeholder}: {first_name} | {last_name}   <- {folders}")
     print()
-    for quell_datei, ziel_rel in aktionen:
-        print(f"  {quell_datei.relative_to(quelle)}  ->  {ziel_rel}")
+    for source_file, target_rel in actions:
+        print(f"  {source_file.relative_to(source)}  ->  {target_rel}")
 
-    for p in uebersprungen:
-        print(f"WARNUNG: Datei auf oberster Ebene wird NICHT übernommen: {p.name}")
-    for p in leere:
-        print(f"HINWEIS: {p} hat keine Dateien (leerer Ordner wird trotzdem angelegt).")
-    for ziel_rel, teil in namen_pruefen(zuordnung, aktionen):
-        print(f"WARNUNG: Zielpfad enthält evtl. noch einen Namensteil '{teil}': {ziel_rel}")
+    for p in skipped:
+        print(f"WARNING: top-level file will NOT be copied: {p.name}")
+    for p in empty:
+        print(f"NOTE: {p} has no files (empty folder is created anyway).")
+    for target_rel, part in check_names(mapping, actions):
+        print(f"WARNING: target path may still contain a name part '{part}': {target_rel}")
 
     if args.dry_run:
-        print("\nDry-run: Es wurde nichts geschrieben.")
+        print("\nDry run: nothing was written.")
         return
 
-    # Doppelte Zielpfade wären ein Programmfehler -> abbrechen statt überschreiben
-    ziele = [z for _, z in aktionen]
-    if len(ziele) != len(set(str(z).casefold() for z in ziele)):
-        sys.exit("Fehler: Doppelte Zieldateinamen ermittelt – Abbruch, nichts geschrieben.")
+    # Duplicate target paths would be a program error -> abort instead of overwriting
+    targets = [t for _, t in actions]
+    if len(targets) != len(set(str(t).casefold() for t in targets)):
+        sys.exit("Error: duplicate target file names detected - aborting, nothing written.")
 
-    ziel.mkdir(parents=True, exist_ok=True)
-    for platzhalter, *_ in zuordnung:
-        (ziel / platzhalter).mkdir(exist_ok=True)
-    for quell_datei, ziel_rel in aktionen:
-        z = ziel / ziel_rel
-        z.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(quell_datei, z)
+    target.mkdir(parents=True, exist_ok=True)
+    for placeholder, *_ in mapping:
+        (target / placeholder).mkdir(exist_ok=True)
+    names_of = {m[0]: name_variants(m[1], m[2]) for m in mapping}
+    pdf_problems = []
+    for source_file, target_rel in actions:
+        t = target / target_rel
+        t.parent.mkdir(parents=True, exist_ok=True)
+        if args.redact_pdf and source_file.suffix.lower() == ".pdf":
+            names = names_of[target_rel.parts[0]]
+            try:
+                count, no_text = redact_pdf(source_file, t, names)
+                print(f"  PDF {target_rel}: {count} redaction(s)")
+                if no_text:
+                    pdf_problems.append(f"{target_rel}: pages {no_text} have no text layer "
+                                        "(scanned?) - names in images are NOT removed")
+                leftover = pdf_text(t).casefold()
+                for n in names:
+                    if n.casefold() in leftover:
+                        pdf_problems.append(f"{target_rel}: '{n}' still found in text after redaction")
+            except Exception as e:  # do not leave an unredacted PDF behind
+                t.unlink(missing_ok=True)
+                pdf_problems.append(f"{target_rel}: NOT copied, redaction failed ({e})")
+        else:
+            shutil.copy2(source_file, t)
 
-    csv_pfad.parent.mkdir(parents=True, exist_ok=True)
-    # utf-8-sig, damit Excel Umlaute korrekt anzeigt
-    with open(csv_pfad, "x", newline="", encoding="utf-8-sig") as f:
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    # utf-8-sig so that Excel displays umlauts correctly
+    with open(csv_path, "x", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f, delimiter=";")
-        if args.csv_kopfzeile:
-            w.writerow(["platzhalter", "vorname", "nachname"])
-        for platzhalter, vorname, nachname, _ in zuordnung:
-            w.writerow([platzhalter, vorname, nachname])
+        if args.csv_header:
+            w.writerow(["placeholder", "firstname", "lastname"])
+        for placeholder, first_name, last_name, _ in mapping:
+            w.writerow([placeholder, first_name, last_name])
 
-    print(f"\nFertig: {len(aktionen)} Dateien nach {ziel} kopiert.")
-    print(f"Zuordnung: {csv_pfad}  (vertraulich – nicht mit den Abgaben weitergeben)")
+    for problem in pdf_problems:
+        print(f"WARNING (PDF): {problem}")
+    print(f"\nDone: {len(actions)} files processed into {target}.")
+    print(f"Mapping: {csv_path}  (confidential - do not share together with the submissions)")
 
 
 if __name__ == "__main__":
